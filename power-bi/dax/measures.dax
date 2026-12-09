@@ -1,0 +1,159 @@
+// DAX measures used in the Superstore report (table: _Measures)
+// Model: FactSales (one row per order line) with DimDate (active: OrderDateKey,
+// inactive: ShipDateKey), DimCustomer, DimProduct, DimLocation, DimShipMode, DimOrder.
+
+// ---------- Core ----------
+Total Sales = SUM ( FactSales[Sales] )
+Total Profit = SUM ( FactSales[Profit] )
+Profit Margin % = DIVIDE ( SUM ( FactSales[Profit] ), SUM ( FactSales[Sales] ) )
+Total Orders = DISTINCTCOUNT ( FactSales[OrderKey] )
+Avg Discount % = AVERAGE ( FactSales[Discount] )
+
+// ---------- Time intelligence ----------
+Sales YTD = TOTALYTD ( [Total Sales], 'DimDate'[Date] )
+Sales PY = CALCULATE ( [Total Sales], SAMEPERIODLASTYEAR ( 'DimDate'[Date] ) )
+Sales YoY % = DIVIDE ( [Total Sales] - [Sales PY], [Sales PY] )
+
+Sales 3M Rolling Avg =
+VAR AnchorDate = MAX ( 'DimDate'[Date] )
+VAR SalesLast3Months =
+    CALCULATE ( [Total Sales], DATESINPERIOD ( 'DimDate'[Date], AnchorDate, -3, MONTH ) )
+RETURN
+    IF ( ISBLANK ( [Total Sales] ), BLANK (), DIVIDE ( SalesLast3Months, 3 ) )
+
+// ---------- Returns (count orders on the fact table so Region filters reach them) ----------
+Returned Orders = CALCULATE ( DISTINCTCOUNT ( FactSales[OrderKey] ), DimOrder[Is Returned] = "Yes" )
+Returned Order Sales = CALCULATE ( [Total Sales], DimOrder[Is Returned] = "Yes" )
+
+Return Rate % =
+VAR ReturnedOrders = CALCULATE ( DISTINCTCOUNT ( FactSales[OrderKey] ), DimOrder[Is Returned] = "Yes" )
+VAR AllOrders = CALCULATE ( DISTINCTCOUNT ( FactSales[OrderKey] ), REMOVEFILTERS ( DimOrder[Is Returned] ) )
+RETURN DIVIDE ( ReturnedOrders, AllOrders )
+
+// ---------- Customers & operations ----------
+Customers with Orders = DISTINCTCOUNT ( FactSales[CustomerKey] )
+
+Repeat Customers =
+COUNTROWS ( FILTER ( VALUES ( FactSales[CustomerKey] ),
+    CALCULATE ( DISTINCTCOUNT ( FactSales[OrderKey] ) ) >= 2 ) )
+
+Repeat Customer Rate % =
+VAR CustomersWithOrders =
+    FILTER ( VALUES ( DimCustomer[CustomerKey] ), CALCULATE ( DISTINCTCOUNT ( FactSales[OrderKey] ) ) >= 1 )
+VAR RepeatCustomers =
+    COUNTROWS ( FILTER ( CustomersWithOrders, CALCULATE ( DISTINCTCOUNT ( FactSales[OrderKey] ) ) >= 2 ) )
+RETURN DIVIDE ( RepeatCustomers, COUNTROWS ( CustomersWithOrders ) )
+
+Avg Days to Ship per Order =
+AVERAGEX ( VALUES ( FactSales[OrderKey] ), CALCULATE ( MAX ( FactSales[Days to Ship] ) ) )
+
+// ---------- Ranking ----------
+Sub-Category Sales Rank =
+IF ( ISINSCOPE ( DimProduct[Sub-Category] ),
+     RANKX ( ALL ( DimProduct[Sub-Category] ), [Total Sales], , DESC, DENSE ) )
+
+// ---------- Dynamic insight text (updates with Year / Region slicers) ----------
+Key Insight Sales =
+VAR Yr  = SELECTEDVALUE ( DimDate[Year] )
+VAR Reg = SELECTEDVALUE ( DimLocation[Region], "All regions" )
+VAR S   = [Total Sales]
+VAR SalesTxt = "$" & FORMAT ( S / 1000, "#,0.0" ) & "K"
+VAR YoYTxt =
+    IF ( HASONEVALUE ( DimDate[Year] ) && NOT ISBLANK ( [Sales PY] ),
+         ", " & FORMAT ( [Sales YoY %], "+0.0%;-0.0%" ) & " vs " & ( Yr - 1 ), "" )
+RETURN
+    IF ( ISBLANK ( S ), "No sales for this selection.",
+         Reg & IF ( ISBLANK ( Yr ), ", all years", ", " & Yr ) & ": sales " & SalesTxt
+         & YoYTxt & ". Profit margin " & FORMAT ( [Profit Margin %], "0.0%" ) & "." )
+
+Key Insight Profit =
+VAR SubCats = FILTER ( VALUES ( DimProduct[Sub-Category] ), NOT ISBLANK ( [Total Profit] ) )
+VAR Worst   = TOPN ( 1, ADDCOLUMNS ( SubCats, "@p", [Total Profit] ), [@p], ASC )
+VAR WName   = MAXX ( Worst, DimProduct[Sub-Category] )
+VAR WProfit = MAXX ( Worst, [@p] )
+VAR HiDisc  = CALCULATE ( [Total Profit], FactSales[Discount] > 0.2 )
+VAR Money   = IF ( WProfit < 0, "-$", "$" ) & FORMAT ( ABS ( WProfit ) / 1000, "#,0.0" ) & "K"
+RETURN
+    "Lowest-profit sub-category: " & WName & " (" & Money & "). "
+    & "Lines discounted above 20%: "
+    & IF ( HiDisc < 0, "-$", "$" ) & FORMAT ( ABS ( HiDisc ) / 1000, "#,0.0" ) & "K profit."
+
+Key Insight Returns =
+VAR Reg = SELECTEDVALUE ( DimLocation[Region], "All regions" )
+VAR TopReg =
+    MAXX ( TOPN ( 1, ALL ( DimLocation[Region] ), [Return Rate %], DESC ), DimLocation[Region] )
+VAR TopRate = CALCULATE ( [Return Rate %], DimLocation[Region] = TopReg )
+RETURN
+    Reg & ": " & FORMAT ( [Returned Orders], "#,0" ) & " of " & FORMAT ( [Total Orders], "#,0" )
+    & " orders returned (" & FORMAT ( [Return Rate %], "0.0%" ) & "). "
+    & "Highest region: " & TopReg & " (" & FORMAT ( TopRate, "0.0%" ) & "). "
+    & "Repeat customer rate " & FORMAT ( [Repeat Customer Rate %], "0.0%" ) & "."
+
+// ---------- Conditional-formatting helper ----------
+Margin Bar Column = IF ( [Profit Margin %] < 0, "#DA291C", "#6B9A1E" )
+
+// ---------- Drill-through page: Regional Detail ----------
+Region Detail Title =
+"Region detail – " & SELECTEDVALUE ( DimLocation[Region], "All regions" )
+    & IF ( HASONEVALUE ( DimDate[Year] ), ", " & SELECTEDVALUE ( DimDate[Year] ), "" )
+
+Returned Orders Context = "of " & FORMAT ( [Total Orders], "#,0" ) & " orders"
+
+Returned Order Sales =
+CALCULATE ( [Total Sales], DimOrder[Is Returned] = "Yes" )
+
+// ---------- What-if discount simulator (page 04) ----------
+// Parameters (Modeling > New parameter): 'Discount Cap' 0-0.8 step 0.05 (default 0.8 = no cap)
+// and 'Volume Loss' 0-0.5 step 0.05 (default 0). Tables edited to GENERATESERIES(0, 0.8001, 0.05)
+// and GENERATESERIES(0, 0.5001, 0.05) so the last step is not lost to floating-point rounding.
+// Assumptions: list price = Sales / (1 - discount); cost unchanged; volume loss only on capped lines.
+Simulated Sales =
+SUMX (
+    FactSales,
+    VAR d       = FactSales[Discount]
+    VAR cap     = [Discount Cap Value]
+    VAR listAmt = DIVIDE ( FactSales[Sales], 1 - d )
+    VAR keep    = IF ( d > cap, 1 - [Volume Loss Value], 1 )
+    RETURN listAmt * ( 1 - MIN ( d, cap ) ) * keep
+)
+
+Simulated Profit =
+SUMX (
+    FactSales,
+    VAR d       = FactSales[Discount]
+    VAR cap     = [Discount Cap Value]
+    VAR listAmt = DIVIDE ( FactSales[Sales], 1 - d )
+    VAR cost    = FactSales[Sales] - FactSales[Profit]
+    VAR keep    = IF ( d > cap, 1 - [Volume Loss Value], 1 )
+    RETURN ( listAmt * ( 1 - MIN ( d, cap ) ) - cost ) * keep
+)
+
+Simulated Margin % = DIVIDE ( [Simulated Profit], [Simulated Sales] )
+
+Profit Change = ROUND ( [Simulated Profit] - [Total Profit], 2 )
+
+Lines Repriced =
+CALCULATE ( COUNTROWS ( FactSales ), FILTER ( FactSales, FactSales[Discount] > [Discount Cap Value] ) ) + 0
+
+Current Margin Label = "Margin " & FORMAT ( [Profit Margin %], "0.0%" )
+
+Simulated Margin Label =
+VAR diff = [Simulated Margin %] - [Profit Margin %]
+RETURN "Margin " & FORMAT ( [Simulated Margin %], "0.0%" )
+    & " (" & IF ( diff >= 0, "▲ ", "▼ " ) & FORMAT ( ABS ( diff ) * 100, "0.0" ) & " pts)"
+
+Profit Change Label =
+FORMAT ( DIVIDE ( [Profit Change], [Total Profit] ), "+0.0%;-0.0%;0.0%" ) & " vs current profit"
+
+Lines Context = "of " & FORMAT ( COUNTROWS ( FactSales ), "#,0" ) & " order lines"
+
+Simulator Insight =
+IF (
+    [Discount Cap Value] >= 0.8,
+    "No cap applied – these are today's numbers. Move the Discount cap slider left to see the profit impact.",
+    "Capping discounts at " & FORMAT ( [Discount Cap Value], "0%" )
+        & IF ( [Volume Loss Value] > 0, " with " & FORMAT ( [Volume Loss Value], "0%" ) & " volume lost on repriced lines", "" )
+        & " changes profit by " & IF ( [Profit Change] >= 0, "+$", "–$" )
+        & FORMAT ( ABS ( [Profit Change] ) / 1000, "#,0.0" ) & "K and margin to "
+        & FORMAT ( [Simulated Margin %], "0.0%" ) & ", repricing " & FORMAT ( [Lines Repriced], "#,0" ) & " lines."
+)
